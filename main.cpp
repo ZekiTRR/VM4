@@ -1,6 +1,5 @@
 #include <iostream>
 
-
 int main() {
 
     constexpr auto lang = "C++";
