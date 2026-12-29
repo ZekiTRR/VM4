@@ -1,4 +1,7 @@
 cmake-build-debug/*
 cmake-build-release/*
+out/*
 .idea/*
 .vscode/*
+.vs/*
+x64-release.lnk

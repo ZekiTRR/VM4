@@ -1,0 +1,205 @@
+#include "compiler/Compiler.hpp"
+#include "interpreter/Interpreter.hpp"
+#include "Loader.hpp"
+#include "ProgramImage.hpp"
+#include <array>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace {
+using Register = CPU::Register;
+using Flag = CPU::Flag;
+using QWord = CPU::QWord;
+using Bytes = std::vector<std::uint8_t>;
+constexpr std::array flagIds{Flag::CF, Flag::ZF, Flag::SF, Flag::OF};
+
+void check(bool condition, std::string_view message) {
+    if (!condition) {
+        throw std::runtime_error(std::string(message));
+    }
+}
+
+void loadProgram(Memory& memory, std::string_view source) {
+    const auto image = Compiler{}.compile(source);
+    check(image.has_value(), image ? "" : image.error());
+    const auto loaded = Loader::initialize(*image, memory);
+    check(loaded.has_value(), loaded ? "" : loaded.error());
+}
+
+void checkMoves() {
+    for (unsigned mask = 0; mask < 16; ++mask) {
+        Memory memory;
+        loadProgram(memory, "mov AX, 72623859790382856\nmov RBX, RAX");
+        CPU cpu;
+        Interpreter interpreter(memory, cpu);
+        for (std::size_t i = 0; i < flagIds.size(); ++i) {
+            cpu.setFlag(flagIds[i], (mask & (1u << i)) != 0);
+        }
+        check(interpreter.step() == true, "MOV immediate did not execute");
+        check(cpu.readRegister(Register::RAX) == 0x0102030405060708ULL,
+              "MOV did not decode a full little-endian QWord");
+        check(cpu.readRegister(Register::RIP) == memory.codeOffset + 10, "Incorrect MOV immediate length");
+        check(interpreter.step() == true, "MOV register did not execute");
+        check(cpu.readRegister(Register::RBX) == cpu.readRegister(Register::RAX), "MOV register failed");
+        for (std::size_t i = 0; i < flagIds.size(); ++i) {
+            check(cpu.flag(flagIds[i]) == ((mask & (1u << i)) != 0), "MOV changed a flag");
+        }
+        check(cpu.readRegister(Register::RIP) == memory.imageSize, "Incorrect MOV register length");
+        check(interpreter.step() == false && interpreter.run().has_value(), "End of code did not stop execution");
+    }
+}
+
+void checkArithmetic() {
+    constexpr QWord max = std::numeric_limits<QWord>::max();
+    constexpr QWord sign = QWord{1} << 63;
+    struct Case {
+        std::string_view instruction;
+        QWord left, right, result;
+        std::array<bool, 4> flags; // CF, ZF, SF, OF
+    };
+    const std::array cases{
+        Case{"add", 0, 0, 0, {false, true, false, false}},
+        Case{"add", 5, 7, 12, {false, false, false, false}},
+        Case{"add", max, 1, 0, {true, true, false, false}},
+        Case{"add", max, 0, max, {false, false, true, false}},
+        Case{"add", sign - 1, 1, sign, {false, false, true, true}},
+        Case{"add", sign, sign, 0, {true, true, false, true}},
+        Case{"add", sign, max, sign - 1, {true, false, false, true}},
+        Case{"add", sign, 1, sign + 1, {false, false, true, false}},
+        Case{"sub", 0, 0, 0, {false, true, false, false}},
+        Case{"sub", 7, 5, 2, {false, false, false, false}},
+        Case{"sub", 0, 1, max, {true, false, true, false}},
+        Case{"sub", max, 0, max, {false, false, true, false}},
+        Case{"sub", sign, 1, sign - 1, {false, false, false, true}},
+        Case{"sub", sign - 1, max, sign, {true, false, true, true}},
+        Case{"sub", sign, max, sign + 1, {true, false, true, false}}
+    };
+    for (const auto& test : cases) {
+        for (const bool immediate : {false, true}) {
+            Memory memory;
+            const auto source = std::string(test.instruction) + " RAX, " +
+                (immediate ? std::to_string(test.right) : "RBX");
+            loadProgram(memory, source);
+            CPU cpu;
+            Interpreter interpreter(memory, cpu);
+            cpu.writeRegister(Register::RAX, test.left);
+            cpu.writeRegister(Register::RBX, test.right);
+            for (std::size_t i = 0; i < flagIds.size(); ++i) {
+                cpu.setFlag(flagIds[i], !test.flags[i]);
+            }
+            const auto result = interpreter.run();
+            check(result.has_value(), result ? "" : result.error());
+            check(cpu.readRegister(Register::RAX) == test.result, "Incorrect arithmetic result: " + source);
+            check(cpu.readRegister(Register::RBX) == test.right, "Arithmetic changed the source register");
+            for (std::size_t i = 0; i < flagIds.size(); ++i) {
+                check(cpu.flag(flagIds[i]) == test.flags[i], "Incorrect arithmetic flag: " + source);
+            }
+        }
+    }
+}
+
+void checkProgram() {
+    Memory memory;
+    loadProgram(memory,
+        "mov RAX, 10\nmov RBX, 7\nadd RAX, RBX\nsub RAX, 2\n"
+        "add RAX, RAX\nsub RBX, RBX\nmov RCX, RAX");
+    CPU cpu;
+    Interpreter interpreter(memory, cpu);
+    check(interpreter.run().has_value(), "Mixed instruction program failed");
+    check(cpu.readRegister(Register::RAX) == 30 && cpu.readRegister(Register::RBX) == 0 &&
+          cpu.readRegister(Register::RCX) == 30 && cpu.flag(Flag::ZF), "Incorrect mixed program state");
+
+    // Code starts after two data bytes, not after the fixed image header.
+    Bytes image(ProgramImage::headerSize, 0);
+    image[0] = 2;
+    image.insert(image.end(), {0xFF, 0xFF, 0x01, 0, 8}); // mov RAX, RIP
+    check(Loader::initialize(image, memory).has_value(), "Failed to load data-prefixed program");
+    Interpreter next(memory, cpu);
+    check(next.run().has_value() && cpu.readRegister(Register::RAX) == memory.imageSize,
+          "RIP operand did not read the next instruction address");
+
+    // A write to RIP must not be overwritten by the automatic advance.
+    loadProgram(memory, "mov RIP, 19");
+    Interpreter jump(memory, cpu);
+    check(jump.run().has_value() && cpu.readRegister(Register::RIP) == memory.imageSize,
+          "MOV to RIP was overwritten");
+    loadProgram(memory, "add RIP, 3\nmov RAX, RAX");
+    Interpreter skip(memory, cpu);
+    check(skip.run().has_value() && cpu.readRegister(Register::RIP) == memory.imageSize,
+          "ADD to RIP did not use the next instruction address");
+}
+
+void checkFailure(Memory& memory, CPU::Address address) {
+    CPU cpu;
+    Interpreter interpreter(memory, cpu);
+    for (unsigned i = 0; i < static_cast<unsigned>(Register::Count); ++i) {
+        cpu.writeRegister(static_cast<Register>(i), 100 + i);
+    }
+    cpu.writeRegister(Register::RIP, address);
+    cpu.setFlag(Flag::CF, true);
+    cpu.setFlag(Flag::OF, true);
+    const CPU before = cpu;
+    const auto result = interpreter.step();
+    check(!result && !result.error().empty(), "Malformed instruction or bounds were accepted");
+    for (unsigned i = 0; i < static_cast<unsigned>(Register::Count); ++i) {
+        const auto reg = static_cast<Register>(i);
+        check(cpu.readRegister(reg) == before.readRegister(reg), "Decode error changed a register");
+    }
+    for (const auto flag : flagIds) {
+        check(cpu.flag(flag) == before.flag(flag), "Decode error changed a flag");
+    }
+}
+
+void checkErrors() {
+    for (const auto opcode : {0x01, 0x02, 0x03, 0x04, 0x05, 0x06}) {
+        const unsigned size = (opcode % 2 == 0) ? 10 : 3;
+        for (unsigned length = 1; length < size; ++length) {
+            Bytes image(ProgramImage::headerSize + length, 0);
+            image[ProgramImage::headerSize] = static_cast<std::uint8_t>(opcode);
+            Memory memory;
+            check(Loader::initialize(image, memory).has_value(), "Failed to load truncated code");
+            memory.bytes.resize(128); // Extra capacity must not hide truncation in the image.
+            checkFailure(memory, memory.codeOffset);
+        }
+    }
+    for (const auto& code : {Bytes{0xFF}, Bytes{0x0B, 0}, Bytes{0x01, 9, 0}, Bytes{0x03, 0, 9},
+                             Bytes{0x05, 0, 255}, Bytes{0x02, 255, 0, 0, 0, 0, 0, 0, 0, 0}}) {
+        Bytes image(ProgramImage::headerSize, 0);
+        image.insert(image.end(), code.begin(), code.end());
+        Memory memory;
+        check(Loader::initialize(image, memory).has_value(), "Failed to load malformed code");
+        checkFailure(memory, memory.codeOffset);
+    }
+    Memory memory;
+    loadProgram(memory, "mov RAX, 0");
+    checkFailure(memory, memory.codeOffset - 1);
+    checkFailure(memory, memory.imageSize + 1);
+    checkFailure(memory, std::numeric_limits<QWord>::max());
+    memory.imageSize = memory.bytes.size() + 1;
+    checkFailure(memory, memory.codeOffset);
+    memory.codeOffset = memory.imageSize + 1;
+    checkFailure(memory, memory.codeOffset);
+
+    Memory empty;
+    loadProgram(empty, "");
+    CPU cpu;
+    Interpreter interpreter(empty, cpu);
+    check(interpreter.run().has_value(), "Empty program did not stop");
+}
+}
+
+int main() {
+    try {
+        checkMoves();
+        checkArithmetic();
+        checkProgram();
+        checkErrors();
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

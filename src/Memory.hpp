@@ -1,18 +1,41 @@
-#include <array>
+#pragma once
+
+#include "CPU.hpp"
+#include <vector>
+#include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <fstream>
+#include <span>
+#include <string>
+#include <string_view>
 
 class Memory {
 
 private:
-    std::array<uint8_t, 65536> memory{};
+    std::ifstream file;
+    std::string sourceBuffer;
 
 public:
-    Memory() = default;
+    ~Memory()
+    {
+        if (file.is_open()) {
+            file.close();
+        }
+    };
 
-    explicit Memory(const std::array<uint8_t, 65536>& initialData) {
-        initialize(initialData);
-    }
+    // Представление действительно до следующего loadSource() или уничтожения Memory.
+    std::expected<std::string_view, std::string> loadSource(const std::filesystem::path& sourcePath);
 
-    void initialize(const std::array<uint8_t, 65536>& initialData);
+#ifdef DEBUG
+    static void DEBUG_Output_Binary(std::span<const std::uint8_t> image);
+#endif
+
+    std::vector<std::uint8_t> bytes;
+    // Код занимает диапазон [codeOffset, imageSize). Остаток памяти свободен.
+    CPU::Address codeOffset{};
+    CPU::Address imageSize{};
+
 
 };
