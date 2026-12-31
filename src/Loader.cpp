@@ -14,7 +14,7 @@ std::expected<CPU::QWord, std::string> Loader::howManyBytesCostData(std::span<co
     return size;
 }
 
-std::expected<void, std::string> Loader::initialize(std::span<const std::uint8_t> image, Memory& memory) {
+std::expected<CPU::Address, std::string> Loader::findCodeOffset(std::span<const std::uint8_t> image) {
     using ProgramImage::headerSize;
     const auto dataSize = howManyBytesCostData(image);
     if (!dataSize) {
@@ -26,13 +26,21 @@ std::expected<void, std::string> Loader::initialize(std::span<const std::uint8_t
     if (*dataSize > image.size() - headerSize) {
         return std::unexpected("Data section exceeds program image");
     }
+    return headerSize + *dataSize;
+}
+
+std::expected<void, std::string> Loader::initialize(std::span<const std::uint8_t> image, Memory& memory) {
+    const auto codeOffset = findCodeOffset(image);
+    if (!codeOffset) {
+        return std::unexpected(codeOffset.error());
+    }
 
     if (memory.bytes.size() < image.size()) {
         memory.bytes.resize(image.size());
     }
     std::memmove(memory.bytes.data(), image.data(), image.size());
     std::fill(memory.bytes.begin() + image.size(), memory.bytes.end(), std::uint8_t{0}); // std::uint8_t{0} to avoid warning 
-    memory.codeOffset = headerSize + *dataSize;
+    memory.codeOffset = *codeOffset;
     memory.imageSize = image.size();
     return {};
 }

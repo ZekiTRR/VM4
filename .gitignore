@@ -1,7 +1,12 @@
 cmake-build-debug/*
 cmake-build-release/*
+# where from?
+build/*
 out/*
+
+# IDE configs
 .idea/*
 .vscode/*
 .vs/*
+
 x64-release.lnk

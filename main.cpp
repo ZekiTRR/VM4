@@ -1,6 +1,5 @@
 #include "compiler/Compiler.hpp"
 #include "Memory.hpp"
-#include "Loader.hpp"
 #include "interpreter/Interpreter.hpp"
 #include <cstdio>
 #include <filesystem>
@@ -34,16 +33,11 @@ int main(int argc, char* argv[]) {
     Memory::DEBUG_Output_Binary(*image);
 #endif
 
-    const auto loaded = Loader::initialize(*image, memory);
-    if (!loaded) { // Check if the binary was loaded successfully
-        std::cerr << loaded.error() << '\n';
-        std::getchar();
-        return 1;
-    }
     CPU cpu;
-    Interpreter interpreter(memory, cpu);
+    Interpreter::Stack stack;
+    Interpreter interpreter(cpu, &stack);
     // Check if the program executed successfully
-    const auto executed = interpreter.run();
+    const auto executed = interpreter.run(image->data(), image->size());
     if (!executed) {
         std::cerr << executed.error() << '\n';
         std::getchar();

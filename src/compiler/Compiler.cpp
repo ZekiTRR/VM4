@@ -6,77 +6,146 @@
 #include <limits>
 #include <optional>
 
+namespace {
+enum class OperandKind { Register, Immediate, MemoryRegister, MemoryImmediate };
+
+struct Operand {
+    OperandKind kind;
+    CPU::Register reg{};
+    CPU::QWord value{};
+};
+
+std::expected<Operand, std::string> readOperand(std::span<const std::string_view>& tokens) {
+    if (tokens.empty()) {
+        return std::unexpected("Expected an operand");
+    }
+    const bool memory = tokens.front() == "[";
+    if (memory) {
+        tokens = tokens.subspan(1);
+    }
+    const bool negative = !tokens.empty() && tokens.front() == "-";
+    if (negative) {
+        if (memory) {
+            return std::unexpected("Memory address must be an unsigned integer or register");
+        }
+        tokens = tokens.subspan(1);
+    }
+    if (tokens.empty()) {
+        return std::unexpected("Expected a register or integer");
+    }
+    const auto token = tokens.front();
+    tokens = tokens.subspan(1);
+    Operand operand{};
+    if (const auto reg = CPU::findRegister(token)) {
+        if (negative) {
+            return std::unexpected("Cannot negate a register");
+        }
+        operand.kind = memory ? OperandKind::MemoryRegister : OperandKind::Register;
+        operand.reg = *reg;
+    } else {
+        if (token.empty() || token.front() < '0' || token.front() > '9') {
+            return std::unexpected("Expected register or integer, got " + std::string(token));
+        }
+        const auto end = token.data() + token.size();
+        const auto [ptr, error] = std::from_chars(token.data(), end, operand.value);
+        constexpr auto signBit = CPU::QWord{1} << (std::numeric_limits<CPU::QWord>::digits - 1);
+        if (error != std::errc{} || ptr != end || (negative && operand.value > signBit)) {
+            return std::unexpected("Integer outside the range -9223372036854775808..18446744073709551615");
+        }
+        if (negative) {
+            operand.value = CPU::QWord{0} - operand.value;
+        }
+        operand.kind = memory ? OperandKind::MemoryImmediate : OperandKind::Immediate;
+    }
+    if (memory) {
+        if (tokens.empty() || tokens.front() != "]") {
+            return std::unexpected("Expected closing ] after memory address");
+        }
+        tokens = tokens.subspan(1);
+    }
+    return operand;
+}
+
+bool isMemory(const Operand& operand) {
+    return operand.kind == OperandKind::MemoryRegister || operand.kind == OperandKind::MemoryImmediate;
+}
+
+void emitOperand(const Operand& operand, std::vector<std::uint8_t>& image) {
+    if (operand.kind == OperandKind::Register || operand.kind == OperandKind::MemoryRegister) {
+        image.push_back(static_cast<std::uint8_t>(operand.reg));
+    } else {
+        for (std::size_t i = 0; i < sizeof(operand.value); ++i) {
+            image.push_back(static_cast<std::uint8_t>(operand.value >> (8 * i)));
+        }
+    }
+}
+}
+
 std::expected<void, std::string> Compiler::encodeInstruction(
     const CPU::Instruction& instruction,
     std::span<const std::string_view> operands,
     std::vector<std::uint8_t>& image) {
-    std::optional<CPU::Register> destination;
+    std::optional<Operand> destination;
     if (instruction.operandCount == 2) {
-        if (operands.empty()) {
-            return std::unexpected("Expected destination register");
+        const auto parsed = readOperand(operands);
+        if (!parsed) {
+            return std::unexpected(parsed.error());
         }
-        destination = CPU::findRegister(operands.front());
-        if (!destination) {
-            return std::unexpected("Unknown destination register: " + std::string(operands.front()));
+        destination = *parsed;
+        if (destination->kind == OperandKind::Immediate) {
+            return std::unexpected("Expected destination register or memory address");
         }
-        if (operands.size() < 2 || operands[1] != ",") {
-            return std::unexpected("Expected comma after destination register");
+        if (operands.empty() || operands.front() != ",") {
+            return std::unexpected("Expected comma after destination operand");
         }
-        operands = operands.subspan(2);
+        operands = operands.subspan(1);
+    }
+    const auto source = readOperand(operands);
+    if (!source) {
+        return std::unexpected(source.error());
+    }
+    if (!operands.empty()) {
+        return std::unexpected("Unexpected tokens after the final operand");
     }
 
-    // Остался источник для MOV/арифметики или единственный операнд PUSH/POP.
-    const bool negative = !operands.empty() && operands.front() == "-";
-    if (negative) {
-        operands = operands.subspan(1); // `-` `30`; so subspan get `30`
-    }
-    if (operands.size() != 1) {
-        return std::unexpected("Expected one operand at end of instruction");
-    }
-    const auto last = operands.front();
-    const auto reg = CPU::findRegister(last);
-    CPU::QWord value{};
-    if (reg) {
-        if (negative) {
-            return std::unexpected("Cannot negate a register");
+    CPU::Opcode opcode{};
+    if (isMemory(*source) || (destination && isMemory(*destination))) {
+        if (instruction.registerOpcode != CPU::Opcode::MovReg) {
+            return std::unexpected("Memory operands are currently supported only by MOV");
         }
+        if (isMemory(*source) && isMemory(*destination)) {
+            return std::unexpected("MOV cannot use two memory operands");
+        }
+        if (isMemory(*source)) {
+            opcode = source->kind == OperandKind::MemoryRegister
+                ? CPU::Opcode::MovRegMemReg : CPU::Opcode::MovRegMemImm;
+        } else if (destination->kind == OperandKind::MemoryRegister) {
+            opcode = source->kind == OperandKind::Register
+                ? CPU::Opcode::MovMemRegReg : CPU::Opcode::MovMemRegImm;
+        } else {
+            opcode = source->kind == OperandKind::Register
+                ? CPU::Opcode::MovMemImmReg : CPU::Opcode::MovMemImmImm;
+        }
+    } else if (source->kind == OperandKind::Register) {
+        opcode = instruction.registerOpcode;
     } else {
         if (!instruction.immediateOpcode) {
             return std::unexpected("Expected register for " + std::string(instruction.name));
         }
-        if (last.front() < '0' || last.front() > '9') {
-            return std::unexpected("Expected register or integer, got " + std::string(last));
-        }
-        const auto end = last.data() + last.size();
-        const auto [ptr, error] = std::from_chars(last.data(), end, value);
-        constexpr auto signBit = CPU::QWord{1} << (std::numeric_limits<CPU::QWord>::digits - 1);
-        if (error != std::errc{} || ptr != end || (negative && value > signBit)) {
-            return std::unexpected("Integer outside the range -9223372036854775808..18446744073709551615");
-        }
-        if (negative) {
-            value = CPU::QWord{0} - value;
-        }
+        opcode = *instruction.immediateOpcode;
     }
-
-    const auto opcode = reg ? instruction.registerOpcode : *instruction.immediateOpcode;
-    image.push_back(static_cast<std::uint8_t>(opcode)); // Put instruction opcode into image
+    image.push_back(static_cast<std::uint8_t>(opcode));
     if (destination) {
-        image.push_back(static_cast<std::uint8_t>(*destination));
+        emitOperand(*destination, image);
     }
-    if (reg) {
-        image.push_back(static_cast<std::uint8_t>(*reg));
-    } else {
-        for (std::size_t i = 0; i < sizeof(value); ++i) {
-            image.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
-        }
-    }
+    emitOperand(*source, image);
     return {};
 }
 
 std::expected<std::vector<std::uint8_t>, std::string> Compiler::compile(std::string_view sourceCode) const {
     std::vector<std::uint8_t> image(ProgramImage::headerSize, 0); // Пустая секция данных и разделитель.
     const CPU::Instruction* instruction = nullptr;
-    std::array<std::string_view, 4> operands; // Максимум четыре токена, например RAX , - 1
+    std::array<std::string_view, 8> operands; // Bracketed addresses and signed immediates.
     std::size_t count = 0;
     std::size_t line = 1;
     const auto fail = [&](std::string message) {
@@ -181,7 +250,7 @@ std::expected<std::string_view, std::string> Compiler::nextToken(std::string_vie
         }
     } else if (remainingSource.starts_with("\r\n")) {
         right = 2;
-    } else if (first != ',' && first != '-' && first != '\n' && first != '\r') {
+    } else if (first != ',' && first != '-' && first != '[' && first != ']' && first != '\n' && first != '\r') {
         return std::unexpected(std::string("Unexpected character: ") + first);
     }
 
